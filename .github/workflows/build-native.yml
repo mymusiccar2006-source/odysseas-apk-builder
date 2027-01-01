@@ -1,0 +1,113 @@
+name: Build native APK
+run-name: "build-${{ inputs.tag }}"
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Unique build tag
+        required: true
+      app_name:
+        description: App name
+        required: true
+      package:
+        description: Java package
+        required: true
+      java_b64:
+        description: MainActivity.java base64
+        required: true
+      permissions:
+        description: Extra permissions comma separated
+        required: false
+        default: ""
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: Install Android packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Write project
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          PKG: ${{ inputs.package }}
+          JAVA_B64: ${{ inputs.java_b64 }}
+          PERMS: ${{ inputs.permissions }}
+        run: |
+          python3 - <<'PY'
+          import os, base64, pathlib, re
+          pkg = os.environ["PKG"].strip()
+          code = base64.b64decode(os.environ["JAVA_B64"]).decode("utf-8")
+          if not re.search(r"^\s*package\s+" + re.escape(pkg) + r"\s*;", code, re.M):
+              raise SystemExit("package mismatch: " + pkg)
+          base = pathlib.Path("app/src/main")
+          jdir = base / "java" / pkg.replace(".", "/")
+          jdir.mkdir(parents=True, exist_ok=True)
+          (jdir / "MainActivity.java").write_text(code, encoding="utf-8")
+          (base / "res/values").mkdir(parents=True, exist_ok=True)
+          app_name = os.environ["APP_NAME"]
+          esc = app_name.replace("&", "&amp;").replace("<", "&lt;")
+          (base / "res/values/strings.xml").write_text('<resources><string name="app_name">%s</string></resources>\n' % esc, encoding="utf-8")
+          perms = ["INTERNET", "ACCESS_NETWORK_STATE", "ACCESS_WIFI_STATE"]
+          for p in re.split(r"[,\s]+", os.environ.get("PERMS", "")):
+              if p and p not in perms:
+                  perms.append(p)
+          manifest = ('<?xml version="1.0" encoding="utf-8"?>\n'
+            '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n'
+            + "".join(' <uses-permission android:name="android.permission.%s"/>\n' % p for p in perms)
+            + ' <application android:label="@string/app_name" android:icon="@android:drawable/sym_def_app_icon" android:theme="@android:style/Theme.Material.Light.NoActionBar">\n'
+            + '  <activity android:name=".MainActivity" android:exported="true">\n'
+            + '   <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>\n'
+            + '  </activity>\n </application>\n</manifest>\n')
+          (base / "AndroidManifest.xml").write_text(manifest, encoding="utf-8")
+          pathlib.Path("settings.gradle").write_text("rootProject.name = 'CloudBuild'\ninclude ':app'\n", encoding="utf-8")
+          pathlib.Path("build.gradle").write_text("buildscript{ repositories{ google(); mavenCentral() }\n dependencies{ classpath 'com.android.tools.build:gradle:8.5.2' } }\nallprojects{ repositories{ google(); mavenCentral() } }\n", encoding="utf-8")
+          pathlib.Path("app/build.gradle").write_text("plugins{ id 'com.android.application' }\nandroid{ namespace '%s'\n compileSdk 34\n defaultConfig{ applicationId '%s'\n minSdk 21\n targetSdk 34\n versionCode 1\n versionName '1.0' }\n buildTypes{ release{ minifyEnabled false } } }\n" % (pkg, pkg), encoding="utf-8")
+          pathlib.Path("gradle.properties").write_text("android.useAndroidX=true\norg.gradle.jvmargs=-Xmx2048m\n", encoding="utf-8")
+          PY
+      - name: Build
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon 2>&1 | tee build.log
+      - name: Verify class in APK
+        env:
+          PKG: ${{ inputs.package }}
+        run: |
+          python3 - <<'PY'
+          import zipfile, os
+          pkg = os.environ["PKG"]
+          want = ("L" + pkg.replace(".", "/") + "/MainActivity;").encode()
+          with zipfile.ZipFile("app/build/outputs/apk/debug/app-debug.apk") as z:
+              ok = any(want in z.read(n) for n in z.namelist() if n.startswith("classes") and n.endswith(".dex"))
+          if not ok:
+              raise SystemExit("MainActivity missing in dex")
+          print("static check OK")
+          PY
+      - name: Publish APK release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: ${{ inputs.app_name }}
+          files: app/build/outputs/apk/debug/app-debug.apk
+          prerelease: false
+      - name: Publish error log
+        if: failure() && hashFiles('build.log') != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}-error
+          name: "Build failed ${{ inputs.tag }}"
+          body: "Η μεταγλώττιση απέτυχε — δες build.log"
+          files: build.log
+          prerelease: true
